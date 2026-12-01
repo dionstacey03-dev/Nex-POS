@@ -17,6 +17,7 @@ const __dirname = path.dirname(__filename);
 const forecastRateLimits = new Map<string, { count: number; resetAt: number }>();
 const FORECAST_RATE_WINDOW_MS = 60_000;
 const FORECAST_RATE_LIMIT = 12;
+const FORECAST_RATE_MAX_BUCKETS = 5000;
 
 interface SkuForecastInput {
   productId: string;
@@ -478,22 +479,30 @@ async function startServer() {
   app.post('/api/ai/stock-forecast', async (req: Request, res: Response) => {
     const now = Date.now();
     const rateKey = req.ip || req.socket.remoteAddress || 'unknown';
-    const rateState = forecastRateLimits.get(rateKey);
-    if (!rateState || rateState.resetAt <= now) {
+    let rateState = forecastRateLimits.get(rateKey);
+    if (rateState && rateState.resetAt <= now) {
+      forecastRateLimits.delete(rateKey);
+      rateState = undefined;
+    }
+
+    if (!rateState) {
+      if (forecastRateLimits.size >= FORECAST_RATE_MAX_BUCKETS) {
+        for (const [key, value] of forecastRateLimits) {
+          if (value.resetAt <= now) forecastRateLimits.delete(key);
+        }
+      }
+      if (forecastRateLimits.size >= FORECAST_RATE_MAX_BUCKETS) {
+        res.setHeader('Retry-After', String(Math.ceil(FORECAST_RATE_WINDOW_MS / 1000)));
+        res.status(429).json({ error: 'Forecast rate limiter capacity reached. Please retry after the current window.' });
+        return;
+      }
       forecastRateLimits.set(rateKey, { count: 1, resetAt: now + FORECAST_RATE_WINDOW_MS });
     } else if (rateState.count >= FORECAST_RATE_LIMIT) {
-      res.setHeader('Retry-After', String(Math.ceil((rateState.resetAt - now) / 1000)));
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil((rateState.resetAt - now) / 1000))));
       res.status(429).json({ error: 'Too many AI forecast requests. Please try again shortly.' });
       return;
     } else {
       rateState.count += 1;
-    }
-
-    // Bound the limiter's memory use on long-lived server instances.
-    if (forecastRateLimits.size > 10_000) {
-      for (const [key, value] of forecastRateLimits) {
-        if (value.resetAt <= now) forecastRateLimits.delete(key);
-      }
     }
 
     try {
