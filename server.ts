@@ -102,6 +102,50 @@ async function startServer() {
 
   app.use(express.json({ limit: '1mb' }));
 
+  // Protect the paid Gemini forecast endpoint from unbounded request bursts.
+  // This is per-process; use a shared gateway/store for multi-instance production.
+  const AI_RATE_WINDOW_MS = 15 * 60 * 1000;
+  const AI_RATE_MAX_REQUESTS = 20;
+  const AI_RATE_MAX_BUCKETS = 5000;
+  const aiRequestBuckets = new Map<string, { count: number; resetAt: number }>();
+
+  app.use('/api/ai', (req: Request, res: Response, next) => {
+    const now = Date.now();
+    const clientKey = req.ip || req.socket.remoteAddress || 'unknown';
+    let bucket = aiRequestBuckets.get(clientKey);
+
+    if (bucket && now >= bucket.resetAt) {
+      aiRequestBuckets.delete(clientKey);
+      bucket = undefined;
+    }
+
+    if (!bucket) {
+      if (aiRequestBuckets.size >= AI_RATE_MAX_BUCKETS) {
+        for (const [key, value] of aiRequestBuckets) {
+          if (now >= value.resetAt) aiRequestBuckets.delete(key);
+        }
+      }
+      if (aiRequestBuckets.size >= AI_RATE_MAX_BUCKETS) {
+        res.setHeader('Retry-After', String(Math.ceil(AI_RATE_WINDOW_MS / 1000)));
+        res.setHeader('RateLimit-Limit', String(AI_RATE_MAX_REQUESTS));
+        res.setHeader('RateLimit-Remaining', '0');
+        return res.status(429).json({ error: 'Rate limiter capacity reached. Retry after the current window.' });
+      }
+      bucket = { count: 0, resetAt: now + AI_RATE_WINDOW_MS };
+      aiRequestBuckets.set(clientKey, bucket);
+    }
+
+    bucket.count += 1;
+    res.setHeader('RateLimit-Limit', String(AI_RATE_MAX_REQUESTS));
+    res.setHeader('RateLimit-Remaining', String(Math.max(0, AI_RATE_MAX_REQUESTS - bucket.count)));
+    res.setHeader('RateLimit-Reset', String(Math.ceil(bucket.resetAt / 1000)));
+    if (bucket.count > AI_RATE_MAX_REQUESTS) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))));
+      return res.status(429).json({ error: 'Too many AI forecast requests. Please wait before trying again.' });
+    }
+    next();
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       status: 'ok',
